@@ -270,6 +270,7 @@ func (d *WebhookDispatcher) sendBatch(chatJID, chatName string, messages []Webho
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "whatsapp-bridge/1.0")
 		if signature != "" {
 			req.Header.Set("X-WhatsApp-Signature", signature)
 		}

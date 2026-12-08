@@ -74,6 +74,7 @@ func TestWebhookDispatcherDebounceAndSignature(t *testing.T) {
 	var mu sync.Mutex
 	var bodies [][]byte
 	var sigs []string
+	var userAgents []string
 	received := make(chan struct{}, 4)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +87,7 @@ func TestWebhookDispatcherDebounceAndSignature(t *testing.T) {
 		mu.Lock()
 		bodies = append(bodies, raw)
 		sigs = append(sigs, r.Header.Get("X-WhatsApp-Signature"))
+		userAgents = append(userAgents, r.Header.Get("User-Agent"))
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		received <- struct{}{}
@@ -144,6 +146,9 @@ func TestWebhookDispatcherDebounceAndSignature(t *testing.T) {
 	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	if sigs[0] != wantSig {
 		t.Fatalf("got signature %q, want %q", sigs[0], wantSig)
+	}
+	if userAgents[0] != "whatsapp-bridge/1.0" {
+		t.Fatalf("got User-Agent %q, want %q", userAgents[0], "whatsapp-bridge/1.0")
 	}
 }
 
