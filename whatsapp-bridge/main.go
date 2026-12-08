@@ -837,40 +837,30 @@ func extractDirectPathFromURL(rawURL string) string {
 	return "/" + parts[1]
 }
 
-// Build HTTP handler for sending reactions
 func newReactHandler(reactFn func(SendReactionRequest) (bool, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
-		// Parse the request body
 		var req SendReactionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request format", http.StatusBadRequest)
 			return
 		}
 
-		// Validate request
 		if req.ChatJID == "" || req.MessageID == "" {
 			http.Error(w, "Chat JID and Message ID are required", http.StatusBadRequest)
 			return
 		}
 
-		// Send the reaction
 		success, message := reactFn(req)
 
-		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
-
-		// Set appropriate status code
 		if !success {
 			w.WriteHeader(http.StatusInternalServerError)
 		}
-
-		// Send response
 		json.NewEncoder(w).Encode(SendReactionResponse{
 			Success: success,
 			Message: message,
@@ -1045,8 +1035,7 @@ func main() {
 	}
 	defer messageStore.Close()
 
-	// Initialize optional outbound webhook dispatcher
-	webhookDispatcher := NewWebhookDispatcher(loadWebhookConfigFromEnv(), logger)
+	webhookDispatcher := NewWebhookDispatcher(parseWebhookConfig(os.Getenv), logger)
 	if webhookDispatcher != nil {
 		logger.Infof("Outbound webhooks enabled (debounce=%s, include_from_me=%t)", webhookDispatcher.cfg.Debounce, webhookDispatcher.cfg.IncludeFromMe)
 	}

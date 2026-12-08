@@ -658,29 +658,24 @@ def send_reaction(
     reaction: str,
     sender: Optional[str] = None
 ) -> Tuple[bool, str]:
+    if not chat_jid or not message_id:
+        return False, "Chat JID and message ID must be provided"
+
+    url = f"{WHATSAPP_API_BASE_URL}/react"
+    payload = {
+        "chat_jid": chat_jid,
+        "message_id": message_id,
+        "reaction": reaction,
+    }
+    if sender:
+        payload["sender"] = sender
+
     try:
-        # Validate input
-        if not chat_jid or not message_id:
-            return False, "Chat JID and message ID must be provided"
-
-        url = f"{WHATSAPP_API_BASE_URL}/react"
-        payload = {
-            "chat_jid": chat_jid,
-            "message_id": message_id,
-            "reaction": reaction,
-        }
-        if sender:
-            payload["sender"] = sender
-
         response = requests.post(url, json=payload)
-
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
+        if response.status_code != 200:
             return False, f"Error: HTTP {response.status_code} - {response.text}"
-
+        result = response.json()
+        return result.get("success", False), result.get("message", "Unknown response")
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:

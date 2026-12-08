@@ -202,12 +202,6 @@ def send_reaction(
     Returns:
         A dictionary containing success status and a status message
     """
-    if not chat_jid or not message_id:
-        return {
-            "success": False,
-            "message": "Chat JID and message ID must be provided"
-        }
-
     success, status_message = whatsapp_send_reaction(chat_jid, message_id, reaction, sender)
     return {
         "success": success,

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,10 +17,9 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-const (
-	webhookMaxAttempts = 3
-	webhookHTTPTimeout = 15 * time.Second
-)
+const webhookHTTPTimeout = 15 * time.Second
+
+var webhookRetryBackoffs = []time.Duration{0, 2 * time.Second, 6 * time.Second}
 
 // WebhookConfig holds environment-driven settings for outbound message webhooks.
 type WebhookConfig struct {
@@ -32,12 +30,10 @@ type WebhookConfig struct {
 	IncludeFromMe bool
 }
 
-// Enabled reports whether outbound webhooks are configured.
 func (c WebhookConfig) Enabled() bool {
 	return c.URL != ""
 }
 
-// AllowsChat reports whether a chat JID matches the optional chat filter.
 func (c WebhookConfig) AllowsChat(chatJID string) bool {
 	if len(c.AllowedChats) == 0 {
 		return true
@@ -74,6 +70,12 @@ type pendingChatBatch struct {
 	timer    *time.Timer
 }
 
+type flushBatch struct {
+	chatJID  string
+	chatName string
+	messages []WebhookMessage
+}
+
 // WebhookDispatcher batches incoming messages per chat and posts them to a webhook URL.
 type WebhookDispatcher struct {
 	cfg     WebhookConfig
@@ -85,10 +87,6 @@ type WebhookDispatcher struct {
 	closed  bool
 	pending map[string]*pendingChatBatch
 	wg      sync.WaitGroup
-}
-
-func loadWebhookConfigFromEnv() WebhookConfig {
-	return parseWebhookConfig(os.Getenv)
 }
 
 func parseWebhookConfig(getenv func(string) string) WebhookConfig {
@@ -141,13 +139,7 @@ func NewWebhookDispatcher(cfg WebhookConfig, logger waLog.Logger) *WebhookDispat
 
 // Enqueue adds a live message to the chat's debounce buffer or dispatches it immediately.
 func (d *WebhookDispatcher) Enqueue(msg WebhookMessage, chatName string) {
-	if d == nil {
-		return
-	}
-	if !d.cfg.AllowsChat(msg.ChatJID) {
-		return
-	}
-	if msg.IsFromMe && !d.cfg.IncludeFromMe {
+	if d == nil || !d.cfg.AllowsChat(msg.ChatJID) || (msg.IsFromMe && !d.cfg.IncludeFromMe) {
 		return
 	}
 
@@ -214,21 +206,17 @@ func (d *WebhookDispatcher) Close() {
 	}
 	d.closed = true
 
-	var toFlush []struct {
-		chatJID  string
-		chatName string
-		messages []WebhookMessage
-	}
+	var toFlush []flushBatch
 	for chatJID, batch := range d.pending {
 		if batch.timer != nil {
 			batch.timer.Stop()
 		}
 		if len(batch.messages) > 0 {
-			toFlush = append(toFlush, struct {
-				chatJID  string
-				chatName string
-				messages []WebhookMessage
-			}{chatJID: chatJID, chatName: batch.chatName, messages: batch.messages})
+			toFlush = append(toFlush, flushBatch{
+				chatJID:  chatJID,
+				chatName: batch.chatName,
+				messages: batch.messages,
+			})
 		}
 		delete(d.pending, chatJID)
 	}
@@ -236,7 +224,6 @@ func (d *WebhookDispatcher) Close() {
 	d.mu.Unlock()
 
 	for _, item := range toFlush {
-		item := item
 		go func() {
 			defer d.wg.Done()
 			d.sendBatch(item.chatJID, item.chatName, item.messages)
@@ -271,10 +258,10 @@ func (d *WebhookDispatcher) sendBatch(chatJID, chatName string, messages []Webho
 		signature = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
 
-	backoffs := []time.Duration{0, 2 * time.Second, 6 * time.Second}
-	for attempt := 0; attempt < webhookMaxAttempts; attempt++ {
+	attempts := len(webhookRetryBackoffs)
+	for attempt, backoff := range webhookRetryBackoffs {
 		if attempt > 0 && d.sleepFn != nil {
-			d.sleepFn(backoffs[attempt])
+			d.sleepFn(backoff)
 		}
 
 		req, err := http.NewRequest(http.MethodPost, d.cfg.URL, bytes.NewReader(body))
@@ -289,7 +276,7 @@ func (d *WebhookDispatcher) sendBatch(chatJID, chatName string, messages []Webho
 
 		resp, err := d.client.Do(req)
 		if err != nil {
-			d.logWarn("Webhook POST failed for %s (attempt %d/%d)", chatJID, attempt+1, webhookMaxAttempts)
+			d.logWarn("Webhook POST failed for %s (attempt %d/%d)", chatJID, attempt+1, attempts)
 			continue
 		}
 		io.Copy(io.Discard, resp.Body)
@@ -301,7 +288,7 @@ func (d *WebhookDispatcher) sendBatch(chatJID, chatName string, messages []Webho
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			d.logWarn("Webhook returned HTTP %d for %s (attempt %d/%d)", resp.StatusCode, chatJID, attempt+1, webhookMaxAttempts)
+			d.logWarn("Webhook returned HTTP %d for %s (attempt %d/%d)", resp.StatusCode, chatJID, attempt+1, attempts)
 			continue
 		}
 
@@ -313,15 +300,15 @@ func (d *WebhookDispatcher) sendBatch(chatJID, chatName string, messages []Webho
 func (d *WebhookDispatcher) logInfo(format string, args ...interface{}) {
 	if d.logger != nil {
 		d.logger.Infof(format, args...)
-	} else {
-		fmt.Printf(format+"\n", args...)
+		return
 	}
+	fmt.Printf(format+"\n", args...)
 }
 
 func (d *WebhookDispatcher) logWarn(format string, args ...interface{}) {
 	if d.logger != nil {
 		d.logger.Warnf(format, args...)
-	} else {
-		fmt.Printf(format+"\n", args...)
+		return
 	}
+	fmt.Printf(format+"\n", args...)
 }
