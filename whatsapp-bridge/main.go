@@ -26,6 +26,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -837,6 +838,21 @@ func extractDirectPathFromURL(rawURL string) string {
 	return "/" + parts[1]
 }
 
+func newHealthHandler(isConnected func() bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		connected := isConnected()
+		w.Header().Set("Content-Type", "application/json")
+		if !connected {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		json.NewEncoder(w).Encode(map[string]bool{"connected": connected})
+	}
+}
+
 func newReactHandler(reactFn func(SendReactionRequest) (bool, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -967,6 +983,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	http.HandleFunc("/api/health", newHealthHandler(client.IsConnected))
+
 	// Handler for sending reactions
 	http.HandleFunc("/api/react", newReactHandler(func(req SendReactionRequest) (bool, string) {
 		fmt.Println("Received request to react to message", req.MessageID, req.ChatJID, req.Reaction)
@@ -1019,6 +1037,16 @@ func main() {
 			return
 		}
 	}
+
+	// Refresh WhatsApp Web client version so older binaries do not fail with HTTP 405
+	verCtx, verCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if latestVer, err := whatsmeow.GetLatestVersion(verCtx, nil); err == nil && latestVer != nil {
+		waStore.SetWAVersion(*latestVer)
+		logger.Infof("Using WhatsApp Web client version %s", latestVer.String())
+	} else if err != nil {
+		logger.Warnf("Could not fetch latest WhatsApp Web version (using compiled default): %v", err)
+	}
+	verCancel()
 
 	// Create client instance
 	client := whatsmeow.NewClient(deviceStore, logger)

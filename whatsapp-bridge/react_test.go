@@ -239,3 +239,23 @@ func TestReactHTTPHandler(t *testing.T) {
 		}
 	})
 }
+
+func TestHealthHTTPHandler(t *testing.T) {
+	t.Run("returns 200 when connected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+		rec := httptest.NewRecorder()
+		newHealthHandler(func() bool { return true }).ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got status %d, want %d", rec.Code, http.StatusOK)
+		}
+	})
+
+	t.Run("returns 503 when disconnected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+		rec := httptest.NewRecorder()
+		newHealthHandler(func() bool { return false }).ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("got status %d, want %d", rec.Code, http.StatusServiceUnavailable)
+		}
+	})
+}
