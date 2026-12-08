@@ -10,6 +10,7 @@ from whatsapp import (
     get_last_interaction as whatsapp_get_last_interaction,
     get_message_context as whatsapp_get_message_context,
     send_message as whatsapp_send_message,
+    send_reaction as whatsapp_send_reaction,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media
@@ -178,6 +179,36 @@ def send_message(
     
     # Call the whatsapp_send_message function with the unified recipient parameter
     success, status_message = whatsapp_send_message(recipient, message)
+    return {
+        "success": success,
+        "message": status_message
+    }
+
+@mcp.tool()
+def send_reaction(
+    chat_jid: str,
+    message_id: str,
+    reaction: str,
+    sender: Optional[str] = None
+) -> Dict[str, Any]:
+    """Send an emoji reaction to a WhatsApp message (pass an empty string to remove a reaction).
+
+    Args:
+        chat_jid: The JID of the chat containing the message (e.g., "123456789@g.us")
+        message_id: The ID of the message to react to
+        reaction: The emoji reaction to send (e.g., "✅"), or "" to remove an existing reaction
+        sender: Optional sender JID or user ID; looked up from the local message store when omitted
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    if not chat_jid or not message_id:
+        return {
+            "success": False,
+            "message": "Chat JID and message ID must be provided"
+        }
+
+    success, status_message = whatsapp_send_reaction(chat_jid, message_id, reaction, sender)
     return {
         "success": success,
         "message": status_message

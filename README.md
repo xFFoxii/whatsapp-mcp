@@ -29,7 +29,7 @@ Here's an example of what you can do when it's connected to Claude.
 1. **Clone this repository**
 
    ```bash
-   git clone https://github.com/lharries/whatsapp-mcp.git
+   git clone https://github.com/xFFoxii/whatsapp-mcp.git
    cd whatsapp-mcp
    ```
 
@@ -137,6 +137,7 @@ Claude can access the following tools to interact with WhatsApp:
 - **get_last_interaction**: Get the most recent message with a contact
 - **get_message_context**: Retrieve context around a specific message
 - **send_message**: Send a WhatsApp message to a specified phone number or group JID
+- **send_reaction**: Send an emoji reaction to a WhatsApp message (pass an empty string to remove a reaction)
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the local file path
@@ -175,6 +176,9 @@ By default, just the metadata of the media is stored in the local database. The 
 ### Authentication Issues
 
 - **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
+- **Pair by phone code**: If QR pairing fails, start the bridge with `WA_PAIR_PHONE=<countrycode+number> go run main.go` and enter the printed code under **WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead**.
+- **Custom local port**: The bridge listens on `127.0.0.1:8080` by default. Set `WA_BRIDGE_PORT` to use another port.
+- **Outbound webhooks**: Set `WA_WEBHOOK_URL` to post incoming live messages as JSON to a webhook endpoint. Optional environment variables: `WA_WEBHOOK_SECRET` (adds an `X-WhatsApp-Signature: sha256=<hex>` HMAC-SHA256 header), `WA_WEBHOOK_CHATS` (comma-separated chat JIDs to include), `WA_WEBHOOK_DEBOUNCE_SECONDS` (per-chat quiet window to coalesce bursts), and `WA_WEBHOOK_INCLUDE_FROM_ME` (`true` by default).
 - **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
 - **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
 - **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.

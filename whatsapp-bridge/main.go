@@ -9,10 +9,12 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -202,6 +204,20 @@ type SendMessageRequest struct {
 	MediaPath string `json:"media_path,omitempty"`
 }
 
+// SendReactionRequest represents the request body for the send reaction API
+type SendReactionRequest struct {
+	ChatJID   string `json:"chat_jid"`
+	MessageID string `json:"message_id"`
+	Reaction  string `json:"reaction"`
+	Sender    string `json:"sender,omitempty"`
+}
+
+// SendReactionResponse represents the response for the send reaction API
+type SendReactionResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
@@ -371,6 +387,94 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	return true, fmt.Sprintf("Message sent to %s", recipient)
 }
 
+// Resolve the target message's sender JID for BuildReaction
+func resolveReactionSender(
+	ctx context.Context,
+	chatJID types.JID,
+	sender string,
+	isFromMe bool,
+	isKnownLID func(context.Context, string) bool,
+) (types.JID, error) {
+	if isFromMe {
+		return types.EmptyJID, nil
+	}
+	if sender == "" {
+		if chatJID.Server == types.GroupServer {
+			return types.EmptyJID, fmt.Errorf("sender is required to react to a group message")
+		}
+		return chatJID.ToNonAD(), nil
+	}
+	if strings.Contains(sender, "@") {
+		parsed, err := types.ParseJID(sender)
+		if err != nil {
+			return types.EmptyJID, fmt.Errorf("error parsing sender JID: %v", err)
+		}
+		return parsed.ToNonAD(), nil
+	}
+	if isKnownLID != nil && isKnownLID(ctx, sender) {
+		return types.NewJID(sender, types.HiddenUserServer), nil
+	}
+	if chatJID.Server == types.HiddenUserServer && chatJID.User == sender {
+		return types.NewJID(sender, types.HiddenUserServer), nil
+	}
+	return types.NewJID(sender, types.DefaultUserServer), nil
+}
+
+// Function to send a reaction to a WhatsApp message
+func sendWhatsAppReaction(client *whatsmeow.Client, messageStore *MessageStore, chatJID, messageID, reaction, sender string) (bool, string) {
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp"
+	}
+
+	var targetChatJID types.JID
+	var err error
+	if strings.Contains(chatJID, "@") {
+		targetChatJID, err = types.ParseJID(chatJID)
+		if err != nil {
+			return false, fmt.Sprintf("Error parsing chat JID: %v", err)
+		}
+		targetChatJID = targetChatJID.ToNonAD()
+	} else {
+		targetChatJID = types.JID{
+			User:   chatJID,
+			Server: types.DefaultUserServer,
+		}
+	}
+
+	isFromMe := false
+	if sender == "" {
+		if messageStore == nil {
+			return false, "Message store unavailable to look up message sender"
+		}
+		sender, isFromMe, err = messageStore.GetMessageSender(messageID, targetChatJID.String())
+		if err != nil {
+			return false, fmt.Sprintf("Error looking up message sender: %v", err)
+		}
+	}
+
+	ctx := context.Background()
+	isKnownLID := func(ctx context.Context, user string) bool {
+		if client.Store == nil || client.Store.LIDs == nil {
+			return false
+		}
+		pn, err := client.Store.LIDs.GetPNForLID(ctx, types.NewJID(user, types.HiddenUserServer))
+		return err == nil && !pn.IsEmpty()
+	}
+
+	senderJID, err := resolveReactionSender(ctx, targetChatJID, sender, isFromMe, isKnownLID)
+	if err != nil {
+		return false, fmt.Sprintf("Error resolving sender JID: %v", err)
+	}
+
+	reactionMsg := client.BuildReaction(targetChatJID, senderJID, messageID, reaction)
+	_, err = client.SendMessage(ctx, targetChatJID, reactionMsg)
+	if err != nil {
+		return false, fmt.Sprintf("Error sending reaction: %v", err)
+	}
+
+	return true, fmt.Sprintf("Reaction sent to message %s in %s", messageID, targetChatJID.String())
+}
+
 // Extract media info from a message
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
 	if msg == nil {
@@ -409,7 +513,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 }
 
 // Handle regular incoming messages with media support
-func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, webhook *WebhookDispatcher, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
@@ -467,6 +571,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		} else if content != "" {
 			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
 		}
+
+		webhook.Enqueue(WebhookMessage{
+			ID:        msg.Info.ID,
+			ChatJID:   chatJID,
+			Sender:    sender,
+			IsFromMe:  msg.Info.IsFromMe,
+			Timestamp: msg.Info.Timestamp,
+			Content:   content,
+			MediaType: mediaType,
+			Filename:  filename,
+		}, name)
 	}
 }
 
@@ -505,6 +620,19 @@ func (store *MessageStore) GetMediaInfo(id, chatJID string) (string, string, str
 	).Scan(&mediaType, &filename, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
 
 	return mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err
+}
+
+// Get sender and is_from_me flag for a message from the database
+func (store *MessageStore) GetMessageSender(id, chatJID string) (string, bool, error) {
+	var sender string
+	var isFromMe bool
+
+	err := store.db.QueryRow(
+		"SELECT COALESCE(sender, ''), COALESCE(is_from_me, 0) FROM messages WHERE id = ? AND chat_jid = ?",
+		id, chatJID,
+	).Scan(&sender, &isFromMe)
+
+	return sender, isFromMe, err
 }
 
 // MediaDownloader implements the whatsmeow.DownloadableMessage interface
@@ -590,8 +718,11 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// Generate a local path for the file, scoped by message ID so burst images do not collide
+	localPath, err = mediaLocalPath(chatDir, messageID, filename)
+	if err != nil {
+		return false, "", "", "", fmt.Errorf("invalid media path: %v", err)
+	}
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -641,7 +772,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -655,24 +786,96 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
-// Extract direct path from a WhatsApp media URL
-func extractDirectPathFromURL(url string) string {
-	// The direct path is typically in the URL, we need to extract it
-	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
+// Sanitize a single filename component so remote values cannot escape chatDir
+func sanitizePathPart(part string) string {
+	cleaned := strings.ReplaceAll(part, "\\", "/")
+	cleaned = filepath.Base(cleaned)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.ContainsAny(cleaned, "/\\") {
+		return ""
+	}
+	return cleaned
+}
 
-	// Find the path part after the domain
-	parts := strings.SplitN(url, ".net/", 2)
-	if len(parts) < 2 {
-		return url // Return original URL if parsing fails
+// Build a per-message local file path confined to chatDir so burst media do not collide or traverse
+func mediaLocalPath(chatDir, messageID, filename string) (string, error) {
+	safeID := sanitizePathPart(messageID)
+	safeName := sanitizePathPart(filename)
+	if safeID == "" || safeName == "" {
+		return "", fmt.Errorf("invalid message ID or filename")
 	}
 
-	pathPart := parts[1]
+	absDir, err := filepath.Abs(chatDir)
+	if err != nil {
+		return "", err
+	}
+	joined := filepath.Join(chatDir, fmt.Sprintf("%s_%s", safeID, safeName))
+	absTarget, err := filepath.Abs(joined)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absDir, absTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("resolved media path escapes chat directory")
+	}
+	return joined, nil
+}
 
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
+// Extract direct path from a WhatsApp media URL, keeping query params required by WhatsApp CDN
+func extractDirectPathFromURL(rawURL string) string {
+	if strings.HasPrefix(rawURL, "/") && !strings.HasPrefix(rawURL, "//") {
+		return rawURL
+	}
+	parsed, err := neturl.Parse(rawURL)
+	if err == nil && parsed.Scheme != "" && parsed.Host != "" && parsed.Path != "" {
+		return parsed.RequestURI()
+	}
+	parts := strings.SplitN(rawURL, ".net/", 2)
+	if len(parts) < 2 {
+		return rawURL
+	}
+	return "/" + parts[1]
+}
 
-	// Create proper direct path format
-	return "/" + pathPart
+// Build HTTP handler for sending reactions
+func newReactHandler(reactFn func(SendReactionRequest) (bool, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Parse the request body
+		var req SendReactionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		// Validate request
+		if req.ChatJID == "" || req.MessageID == "" {
+			http.Error(w, "Chat JID and Message ID are required", http.StatusBadRequest)
+			return
+		}
+
+		// Send the reaction
+		success, message := reactFn(req)
+
+		// Set response headers
+		w.Header().Set("Content-Type", "application/json")
+
+		// Set appropriate status code
+		if !success {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+
+		// Send response
+		json.NewEncoder(w).Encode(SendReactionResponse{
+			Success: success,
+			Message: message,
+		})
+	}
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
@@ -774,8 +977,16 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for sending reactions
+	http.HandleFunc("/api/react", newReactHandler(func(req SendReactionRequest) (bool, string) {
+		fmt.Println("Received request to react to message", req.MessageID, req.ChatJID, req.Reaction)
+		success, message := sendWhatsAppReaction(client, messageStore, req.ChatJID, req.MessageID, req.Reaction, req.Sender)
+		fmt.Println("Reaction sent", success, message)
+		return success, message
+	}))
+
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
@@ -800,14 +1011,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -834,12 +1045,18 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// Initialize optional outbound webhook dispatcher
+	webhookDispatcher := NewWebhookDispatcher(loadWebhookConfigFromEnv(), logger)
+	if webhookDispatcher != nil {
+		logger.Infof("Outbound webhooks enabled (debounce=%s, include_from_me=%t)", webhookDispatcher.cfg.Debounce, webhookDispatcher.cfg.IncludeFromMe)
+	}
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
+			handleMessage(client, messageStore, v, webhookDispatcher, logger)
 
 		case *events.HistorySync:
 			// Process history sync events
@@ -857,7 +1074,42 @@ func main() {
 	connected := make(chan bool, 1)
 
 	// Connect to WhatsApp
-	if client.Store.ID == nil {
+	if client.Store.ID == nil && os.Getenv("WA_PAIR_PHONE") != "" {
+		// Pair-by-code path: WhatsApp's QR flow gained an unhandled
+		// companion_reg_refresh stage (2026-07-28) that whatsmeow cannot
+		// complete; the link-code flow is a separate registration path.
+		err = client.Connect()
+		if err != nil {
+			logger.Errorf("Failed to connect: %v", err)
+			return
+		}
+		code, err := client.PairPhone(context.Background(), os.Getenv("WA_PAIR_PHONE"), true, whatsmeow.PairClientChrome, "Chrome (macOS)")
+		if err != nil {
+			logger.Errorf("Failed to start phone pairing: %v", err)
+			return
+		}
+		fmt.Printf("\nOn your phone: WhatsApp > Settings > Linked Devices > Link a Device > Link with phone number instead, then enter this code:\n\n    %s\n\n", code)
+		paired := false
+		for i := 0; i < 180; i++ {
+			if client.Store.ID != nil {
+				paired = true
+				break
+			}
+			time.Sleep(time.Second)
+		}
+		if !paired {
+			logger.Errorf("Timeout waiting for the pairing code to be entered")
+			return
+		}
+		fmt.Println("\nPaired! Waiting for the session to come up...")
+		time.Sleep(3 * time.Second)
+		if !client.IsConnected() {
+			if err := client.Connect(); err != nil {
+				logger.Errorf("Failed to reconnect after pairing: %v", err)
+				return
+			}
+		}
+	} else if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
 		qrChan, _ := client.GetQRChannel(context.Background())
 		err = client.Connect()
@@ -906,7 +1158,15 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	port := 8080
+	if p := strings.TrimSpace(os.Getenv("WA_BRIDGE_PORT")); p != "" {
+		if n, err := strconv.Atoi(p); err == nil && n >= 1 && n <= 65535 {
+			port = n
+		} else {
+			logger.Warnf("Invalid WA_BRIDGE_PORT %q; falling back to %d", p, port)
+		}
+	}
+	startRESTServer(client, messageStore, port)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -918,6 +1178,7 @@ func main() {
 	<-exitChan
 
 	fmt.Println("Disconnecting...")
+	webhookDispatcher.Close()
 	// Disconnect client
 	client.Disconnect()
 }
@@ -973,7 +1234,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1249,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
